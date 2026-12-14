@@ -17,7 +17,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: termux-python-weekly-${{ github.ref }}
@@ -35,7 +35,9 @@ jobs:
       matrix: ${{ steps.versions.outputs.matrix }}
       count: ${{ steps.versions.outputs.count }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - id: versions
         name: Resolve Python.org versions and Termux recipes
         env:
@@ -44,7 +46,7 @@ jobs:
           python3 scripts/resolve_versions.py \
             --write resolved-versions.json \
             --github-output "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: resolved-versions
           path: resolved-versions.json
@@ -61,12 +63,16 @@ jobs:
       max-parallel: 3
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Enable aarch64 containers through QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          cache-image: false
 
       - name: Clone current Termux build system
         run: |
@@ -143,7 +149,7 @@ jobs:
         run: |
           (cd dist && sha256sum * | sort -k2 > "SHA256SUMS-${{ matrix.minor }}.build")
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: ${{ !cancelled() && steps.checksums.outcome == 'success' }}
         with:
           name: python-${{ matrix.minor }}
@@ -157,12 +163,16 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Enable aarch64 containers through QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          cache-image: false
 
       - name: Clone Termux packages
         run: git clone --depth=1 https://github.com/termux/termux-packages.git termux-packages
@@ -199,7 +209,7 @@ jobs:
               uvx --version
             '
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: uv-aarch64
           path: dist/
@@ -215,7 +225,9 @@ jobs:
       workerd: ${{ steps.versions.outputs.workerd }}
       esbuild: ${{ steps.versions.outputs.esbuild }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Resolve stable Wrangler and matching native dependencies
         id: versions
@@ -253,7 +265,7 @@ jobs:
           echo "pnpm=$pnpm_version" >> "$GITHUB_OUTPUT"
 
       - name: Set up matching Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: ${{ steps.versions.outputs.node }}
 
@@ -391,10 +403,14 @@ jobs:
         run: |
           set -Eeuo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          curl -fsSL --retry 4 --retry-all-errors https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
-          sed -i '/apt-get install/d' /tmp/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 19
+          # Use the signed Noble repository instead of running a live installer as root.
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $RUNNER_TEMP/llvm.asc" | sha256sum -c -
+          sudo install -m 0644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/termux-python-llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/termux-python-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-19 main' \
+            | sudo tee /etc/apt/sources.list.d/termux-python-llvm.list >/dev/null
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y -qq --no-install-recommends \
             clang-19 \
             lld-19 \
@@ -413,9 +429,11 @@ jobs:
           printf 'host libatomic: %s\n' "$libatomic"
 
       - name: Enable aarch64 containers through QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          cache-image: false
 
       - name: Select Android NDK and Bazelisk
         run: |
@@ -433,7 +451,7 @@ jobs:
           test -x "$ndk_prebuilt/bin/llvm-nm"
           "$ndk_prebuilt/bin/llvm-nm" --defined-only "$builtins"             | grep -E '(^|[[:space:]])__clear_cache$'
           printf 'Android compiler-rt builtins: %s\n' "$builtins"
-          GOBIN="$HOME/.local/bin" go install github.com/bazelbuild/bazelisk@latest
+          GOBIN="$HOME/.local/bin" go install github.com/bazelbuild/bazelisk@v1.31.0
 
       - name: Prepare Android build-time target runner
         run: |
@@ -535,7 +553,7 @@ jobs:
             "${{ steps.versions.outputs.workerd }}" \
             "${{ steps.versions.outputs.esbuild }}"
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         # Keep a built candidate for diagnosis without relaxing the publish gate.
         if: ${{ always() && !cancelled() && steps.package.outcome == 'success' }}
         with:
@@ -556,8 +574,10 @@ jobs:
       WORKERD_VERSION: ${{ needs.build-wrangler.outputs.workerd }}
       ESBUILD_VERSION: ${{ needs.build-wrangler.outputs.esbuild }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: wrangler-aarch64
           path: dist
@@ -575,7 +595,7 @@ jobs:
             "/work/dist/wrangler_${WRANGLER_VERSION}_aarch64.deb" \
             "$WRANGLER_VERSION" "$WORKERD_VERSION" "$ESBUILD_VERSION" \
             2>&1 | tee wrangler-native-smoke.log
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: ${{ always() }}
         with:
           name: wrangler-native-smoke
@@ -584,16 +604,20 @@ jobs:
           retention-days: 14
 
   publish:
+    permissions:
+      contents: write
     name: Publish immutable weekly release
     needs: [resolve, build-python, build-uv, build-wrangler, verify-wrangler-native]
     if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && !inputs.wrangler_only && needs.resolve.result == 'success' && needs.build-wrangler.result == 'success' && needs.verify-wrangler-native.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download successful Python artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: python-*
           path: dist
@@ -601,14 +625,14 @@ jobs:
 
       - name: Download successful uv artifact
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: uv-aarch64
           path: dist
           merge-multiple: true
 
       - name: Download successful Wrangler artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: wrangler-aarch64
           path: dist

@@ -13,7 +13,9 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Compile Python scripts
         run: python3 -m compileall -q scripts server
@@ -25,7 +27,7 @@ jobs:
         run: cargo test --locked --manifest-path tests/termux-tls/Cargo.toml
 
       - name: Check shell syntax
-        run: bash -n install.sh scripts/*.sh
+        run: for file in install.sh scripts/*.sh; do bash -n "$file"; done
 
       - name: Validate JSON configuration
         run: python3 -m json.tool config/series.json >/dev/null

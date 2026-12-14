@@ -54,6 +54,41 @@ def extract_recipe(tree: Path, recipe_ref: str) -> None:
         shutil.copytree(source, destination)
 
 
+def reconcile_tkinter_owner(tree: Path) -> None:
+    """Keep historical Python's Tkinter split in this disposable build tree.
+
+    termux/termux-packages@a9dfd4d moved the split and a nested Python
+    build to Tk. The pinned Python recipes already build and check Tkinter.
+    Do not drop their module, change the Tk version, or mask other duplicates.
+    """
+    python_split = tree / "packages/python/python-tkinter.subpackage.sh"
+    tk_split = tree / "packages/tk/python-tkinter.subpackage.sh"
+    if not python_split.is_file() or not tk_split.is_file():
+        return
+    build = tk_split.with_name("build.sh")
+    if any(p.is_symlink() or not p.resolve().is_relative_to(tree.resolve())
+           for p in (python_split, tk_split, build)):
+        raise RuntimeError("Refusing to modify a redirected Tkinter recipe")
+    source = build.read_text(encoding="utf-8")
+    marker = "\t# Building the tkinter-only variant of python\n"
+    dependency = 'TERMUX_PKG_BUILD_DEPENDS="python"\n'
+    prefix, _, suffix = source.partition(marker)
+    if (
+        source.count(marker) != 1
+        or prefix.count(dependency) != 1
+        or not suffix.startswith("\t(\n\t\texport TERMUX_PYTHON_TKINTER_ONLY=true\n")
+        or not suffix.rstrip().endswith("\n\t)\n}")
+        or suffix.count("\n\t)\n") != 1
+        or 'TERMUX_SUBPKG_DEPENDS="python"' not in tk_split.read_text(encoding="utf-8").splitlines()
+        or not re.search(r'^TERMUX_SUBPKG_DEPENDS="(?:tcl, )?tk"$',
+                         python_split.read_text(encoding="utf-8"), re.M)
+    ):
+        raise RuntimeError("Unknown duplicate python-tkinter layout; review upstream Tk")
+    build.write_text(prefix.replace(dependency, "").rstrip() + "\n}\n", encoding="utf-8", newline="\n")
+    tk_split.unlink()
+    print("Using historical Python's python-tkinter split instead of Tk's nested Python build")
+
+
 def prepare_current_build_system(tree: Path, minor: str) -> None:
     """Make the current Termux host-Python helper usable with old recipes."""
     helper = tree / "scripts" / "build" / "setup" / "termux_setup_build_python.sh"
@@ -78,6 +113,7 @@ def prepare_current_build_system(tree: Path, minor: str) -> None:
         f'{indent}for f in "$TERMUX_SCRIPTDIR"/packages/python/{patch_glob}; do\n'
         f'{indent}\t[[ -f "$f" ]] || continue\n'
     )
+    reconcile_tkinter_owner(tree)
     updated = helper_text[:match.start()] + replacement + helper_text[match.end():]
     if updated != helper_text:
         helper.write_text(updated, encoding="utf-8", newline="\n")
