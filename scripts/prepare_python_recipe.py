@@ -239,6 +239,118 @@ def replace_source_checksum(build_sh: str, checksum: str) -> str:
     return updated
 
 
+def adapt_openssl4(source: str) -> str:
+    """Port the legacy _ssl certificate readers to OpenSSL's public API.
+
+    OpenSSL 4 made ASN1_STRING opaque and removed SSLv3_method. Keep the
+    lengths (including embedded NULs) and the original protocol checks on
+    older libraries. CPython 3.13+ already uses the public accessors.
+    """
+    updated = source
+    if "name->d.ip->" in updated or re.search(r"\buri->(?:length|data)\b", updated):
+        for before, after in (
+            ("name->d.ip->length", "ASN1_STRING_length(name->d.ip)"),
+            ("unsigned char *p = name->d.ip->data;",
+             "const unsigned char *p = ASN1_STRING_get0_data(name->d.ip);"),
+            ("(char *)uri->data", "(const char *)ASN1_STRING_get0_data(uri)"),
+            ("uri->length", "ASN1_STRING_length(uri)"),
+        ):
+            if updated.count(before) != 2:
+                raise RuntimeError(f"Unrecognized _ssl ASN.1 access: {before}")
+            updated = updated.replace(before, after)
+
+    # OpenSSL no longer defines OPENSSL_NO_SSL3 when the whole API was
+    # removed. Define it locally only for _ssl, after reading the headers.
+    marker = '#include "openssl/ssl.h"\n'
+    guard = (
+        "#if OPENSSL_VERSION_NUMBER >= 0x40000000L && !defined(OPENSSL_NO_SSL3)\n"
+        "#  define OPENSSL_NO_SSL3\n"
+        "#endif\n"
+    )
+    if "SSLv3_method()" in updated and guard not in updated:
+        if updated.count(marker) != 1 or "!defined(OPENSSL_NO_SSL3)" not in updated:
+            raise RuntimeError("Unrecognized CPython SSLv3 conditional")
+        updated = updated.replace(marker, marker + guard, 1)
+    return updated
+
+
+def adapt_tcl9(source: str) -> str:
+    """Keep Tcl 8 int-sized calls compatible with the Tcl 9 headers in Termux."""
+    if "typedef int Tcl_Size;" in source or "#define TCL_8_API" in source:
+        return source
+    # CPython <= 3.11 uses the int-sized API. Tcl 9 supplies compatibility
+    # wrappers for these calls. A cast to Tcl_Size * would corrupt the stack.
+    replacements = [
+        ("#include <tcl.h>", "#define TCL_8_API\n#include <tcl.h>"),
+        ("#ifndef WITH_APPINIT",
+         "#if TK_MAJOR_VERSION >= 9\nint Tcl_AppInit(Tcl_Interp *);\n#endif\n\n"
+         "#ifndef WITH_APPINIT"),
+    ]
+    if "mp_to_ubin(&bigValue" not in source:
+        # 3.9 and 3.10 predate 3.11's switch to the size_t-based TomMath
+        # functions. Use the same API for Tcl 9 without dropping Tcl 8.
+        replacements.extend([
+            ("    mp_init(&bigValue);",
+             "    if (mp_init(&bigValue) != MP_OKAY) {\n"
+             "        Py_DECREF(hexstr);\n        PyErr_NoMemory();\n        return NULL;\n    }"),
+            ("    unsigned long numBytes;",
+             "#if TK_MAJOR_VERSION >= 9\n    size_t numBytes;\n#else\n"
+             "    unsigned long numBytes;\n#endif"),
+            ("    numBytes = mp_unsigned_bin_size(&bigValue);",
+             "#if TK_MAJOR_VERSION >= 9\n    numBytes = mp_ubin_size(&bigValue);\n#else\n"
+             "    numBytes = mp_unsigned_bin_size(&bigValue);\n#endif"),
+            ("    if (mp_to_unsigned_bin_n(&bigValue, bytes,\n"
+             "                                &numBytes) != MP_OKAY) {",
+             "#if TK_MAJOR_VERSION >= 9\n"
+             "    if (mp_to_ubin(&bigValue, bytes, numBytes, NULL) != MP_OKAY) {\n#else\n"
+             "    if (mp_to_unsigned_bin_n(&bigValue, bytes, &numBytes) != MP_OKAY) {\n#endif"),
+        ])
+    for before, after in replacements:
+        if source.count(before) != 1:
+            raise RuntimeError(f"Unrecognized legacy Tkinter source: {before}")
+        source = source.replace(before, after)
+    return source
+
+
+def add_android_compat_patches(tree: Path, archive: bytes, version: str) -> None:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:xz") as tar:
+        for name, adapt in (("_ssl", adapt_openssl4), ("_tkinter", adapt_tcl9)):
+            path = f"Modules/{name}.c"
+            src = tar.extractfile(f"Python-{version}/{path}")
+            if src is None:
+                raise RuntimeError(f"CPython {path} source not found")
+            original = src.read().decode("utf-8")
+            revised = adapt(original)
+            if original != revised:
+                patch = tree / f"packages/python/zz-termux-python-{name}.patch"
+                diff = "".join(difflib.unified_diff(
+                    original.splitlines(keepends=True), revised.splitlines(keepends=True),
+                    fromfile="a/" + path, tofile="b/" + path,
+                ))
+                patch.write_text(diff, encoding="utf-8", newline="\n")
+
+
+def add_tk_build_headers(build_sh: str) -> str:
+    """Current Tcl's tclTomMath.h includes tommath.h when building _tkinter."""
+    dep_line = re.compile(r'^TERMUX_PKG_BUILD_DEPENDS="([^"$\n]+)"$', re.M)
+    matches = dep_line.findall(build_sh)
+    if not matches:
+        if "TERMUX_PKG_BUILD_DEPENDS=" in build_sh:
+            raise RuntimeError("Unsupported Python build dependency layout")
+        marker = 'TERMUX_PKG_SUGGESTS="python-tkinter"'
+        if build_sh.count(marker) != 1:
+            raise RuntimeError("Missing historical Python Tkinter package declaration")
+        return build_sh.replace(marker, 'TERMUX_PKG_BUILD_DEPENDS="libtommath, tk"\n' + marker)
+    if len(matches) != 1:
+        raise RuntimeError("Multiple Python build dependency declarations")
+    deps = [dep.strip() for dep in matches[0].split(",")]
+    if "tk" not in deps:
+        raise RuntimeError("Historical Python recipe does not build with Tk")
+    if "libtommath" not in deps:
+        deps.append("libtommath")
+    return dep_line.sub('TERMUX_PKG_BUILD_DEPENDS="' + ", ".join(deps) + '"', build_sh)
+
+
 def modernize_recipe(build_sh: str, minor: str) -> str:
     build_sh = build_sh.replace("TERMUX_MAKE_PROCESSES", "TERMUX_PKG_MAKE_PROCESSES")
 
@@ -264,6 +376,19 @@ def modernize_recipe(build_sh: str, minor: str) -> str:
             if helper_call not in build_sh:
                 raise RuntimeError("Legacy recipe has no build-Python helper call")
             build_sh = build_sh.replace(helper_call, helper_call + legacy_flags, 1)
+
+    if tuple(map(int, minor.split("."))) <= (3, 10):
+        # setup.py searches only through Tcl 8.6. Pass the target flags
+        # using Autoconf's --with-tcltk-* environment equivalents, so that
+        # the spaces in pkg-config's multi-library result stay intact.
+        tk_flags = (
+            '\twith_tcltk_includes=$(pkg-config --cflags tk tcl)\n'
+            '\twith_tcltk_libs=$(pkg-config --libs tk tcl)\n'
+            '\ttest -n "$with_tcltk_includes" && test -n "$with_tcltk_libs" || '
+            'termux_error_exit "Tcl/Tk cross flags not found"\n'
+            '\texport with_tcltk_includes with_tcltk_libs\n'
+        )
+        build_sh = build_sh.replace(helper_call, helper_call + tk_flags, 1)
 
     build_sh = build_sh.replace(
         'TERMUX_PKG_LICENSE="PythonPL"',
@@ -334,6 +459,8 @@ def main() -> int:
     checksum = hashlib.sha256(source).hexdigest()
     removed_patches = remove_obsolete_source_patches(args.tree, source, args.version)
     refresh_mimetypes_patch(args.tree, source, args.version)
+    if tuple(map(int, args.minor.split("."))) <= (3, 12):
+        add_android_compat_patches(args.tree, source, args.version)
     for patch in removed_patches:
         print(f"Removed obsolete source patch already present in CPython {args.version}: {patch}")
 
@@ -341,6 +468,8 @@ def main() -> int:
     build_sh = recipe_path.read_text(encoding="utf-8")
     build_sh = replace_version(build_sh, args.version)
     build_sh = replace_source_checksum(build_sh, checksum)
+    if tuple(map(int, args.minor.split("."))) <= (3, 12):
+        build_sh = add_tk_build_headers(build_sh)
     build_sh = modernize_recipe(build_sh, args.minor)
     recipe_path.write_text(build_sh, encoding="utf-8", newline="\n")
 

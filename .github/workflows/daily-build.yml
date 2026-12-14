@@ -471,14 +471,27 @@ jobs:
           set -Eeuo pipefail
           # Adding Android to RUST_TARGET_TRIPLES changes crate_universe's
           # platform graph. Regenerate that metadata using the existing pins.
+          # workerd defaults to strict Bzlmod verification. Refresh only
+          # the Android graph before the strict build, like upstream's
+          # update-lockfile, but limit analysis to our actual target.
+          cp MODULE.bazel.lock "$RUNNER_TEMP/workerd-before-android.lock"
           if [[ -f deps/rust/cargo-bazel-lock.json ]]; then
             "$HOME/.local/bin/bazelisk" fetch \
               --enable_platform_specific_config=false \
+              --lockfile_mode=update \
               --repo_env=CARGO_BAZEL_REPIN=workspace \
               --repo=@crates_vendor
             git diff --exit-code -- deps/rust/Cargo.lock
             sha256sum deps/rust/Cargo.lock deps/rust/cargo-bazel-lock.json
           fi
+          "$HOME/.local/bin/bazelisk" build //src/workerd/server:workerd \
+            --enable_platform_specific_config=false \
+            --config=release_android --platforms=//:android_arm64 \
+            --jobs=4 --nobuild --lockfile_mode=update
+          python3 ../scripts/verify_workerd_android_lock.py \
+            "$RUNNER_TEMP/workerd-before-android.lock" MODULE.bazel.lock
+          git diff --exit-code -- deps/rust/Cargo.lock
+          sha256sum MODULE.bazel.lock
 
       - name: Build matching workerd from source for Android aarch64
         working-directory: workerd
@@ -489,6 +502,7 @@ jobs:
             --config=release_android \
             --platforms=//:android_arm64 \
             --jobs=4 \
+            --lockfile_mode=error \
             --verbose_failures
 
       - name: Verify Android native binaries
